@@ -110,7 +110,7 @@
 
         #left-panel {
             position: fixed;
-            left: 0; top: 0; bottom: 0;
+            left: 0; top: 0; bottom: 56px;
             width: 220px;
             background: #E1E1E1;
             display: flex;
@@ -265,11 +265,12 @@
         }
         #edit-popup h3 { margin: 0 0 16px; font-size: 16px; color: #424242; }
         #edit-popup label { display: block; margin-bottom: 6px; font-size: 13px; color: #424242; }
-        #edit-popup input, #edit-popup textarea {
+        #edit-popup input, #edit-popup textarea, #edit-popup select {
             width: 100%; box-sizing: border-box;
             background: #fff; border: 1px solid #fff; color: #424242;
             padding: 8px; border-radius: 4px; font-size: 14px; margin-bottom: 14px;
         }
+        #edit-popup select { font-family: 'OpenDyslexicCanvas', Arial; cursor: pointer; }
         #edit-popup textarea { resize: vertical; }
         #edit-buttons { display: flex; justify-content: flex-end; gap: 10px; }
         #edit-cancel {
@@ -281,10 +282,90 @@
             background: #0884F7; color: #fff; border-radius: 4px; cursor: pointer;
         }
 
+        /* ---- Bottom category bar (paint swatches) ---- */
+        #category-bar {
+            position: fixed;
+            left: 0; right: 0; bottom: 0;
+            height: 56px;
+            box-sizing: border-box;
+            background: #E1E1E1;
+            border-top: 1px solid #c4c4c4;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 0 12px;
+            z-index: 130;
+            box-shadow: 0 -2px 8px rgba(0,0,0,0.08);
+        }
+        #category-bar-label {
+            font-size: 10px;
+            text-transform: uppercase;
+            color: #424242;
+            letter-spacing: 1px;
+            flex-shrink: 0;
+        }
+        #category-tabs {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex: 1;
+            overflow-x: auto;
+            height: 100%;
+        }
+        .cat-tab {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-shrink: 0;
+            padding: 5px 10px;
+            background: #fff;
+            border: 1px solid #c4c4c4;
+            border-radius: 16px;
+            cursor: pointer;
+            font-size: 12px;
+            color: #424242;
+            user-select: none;
+            transition: border-color 0.15s, opacity 0.15s;
+        }
+        .cat-tab:hover { border-color: #0884F7; }
+        .cat-color {
+            width: 14px; height: 14px;
+            border-radius: 50%;
+            flex-shrink: 0;
+            border: 1px solid rgba(0,0,0,0.2);
+        }
+        .cat-name { white-space: nowrap; }
+        .cat-tab.cat-disabled { opacity: 0.45; }
+        .cat-tab.cat-disabled .cat-name { text-decoration: line-through; }
+        .cat-rename-input {
+            font-family: 'OpenDyslexicCanvas', Arial;
+            background: #6B6B6B;
+            color: #fff;
+            padding: 1px 5px;
+            border: none;
+            border-radius: 3px;
+            font-size: 12px;
+            width: 90px;
+            min-width: 0;
+        }
+        #add-category-btn {
+            flex-shrink: 0;
+            font-family: 'OpenDyslexicCanvas', Arial;
+            padding: 5px 12px;
+            background: transparent;
+            border: 1px dashed #424242;
+            color: #424242;
+            border-radius: 16px;
+            cursor: pointer;
+            font-size: 11px;
+            transition: border-color 0.15s, color 0.15s;
+        }
+        #add-category-btn:hover { border-color: #0884F7; color: #0884F7; }
+
         /* ---- Right queue panel (checking against) ---- */
         #queue-panel {
             position: fixed;
-            top: 0; right: 0; bottom: 0;
+            top: 0; right: 0; bottom: 56px;
             width: 240px;
             background: #E1E1E1;
             border-left: 1px solid #c4c4c4;
@@ -429,6 +510,8 @@
         <input id="edit-label" type="text" />
         <label for="edit-description">Description</label>
         <textarea id="edit-description" rows="4"></textarea>
+        <label for="edit-category">Category</label>
+        <select id="edit-category"></select>
         <div id="edit-buttons">
             <button id="edit-cancel">Cancel</button>
             <button id="edit-save">Save</button>
@@ -457,6 +540,12 @@
         <div id="queue-overall">0/0 checked</div>
     </div>
     <ul id="queue-list"></ul>
+</div>
+
+<div id="category-bar">
+    <div id="category-bar-label">Categories</div>
+    <div id="category-tabs"></div>
+    <button id="add-category-btn">+ Category</button>
 </div>
 
 <div id="connection-overlay">

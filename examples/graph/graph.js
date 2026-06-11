@@ -84,6 +84,21 @@ Drawing.SimpleGraph = function(options) {
   var activeTween = null;
   var lastFrameTime = Date.now();
 
+  // ---- Categories ----------------------------------------------------------
+  // Up to 10 user-created categories; a node belongs to exactly one and its
+  // colour is driven entirely by that category (req 2). Colours are applied in
+  // this fixed order as categories are created.
+  var CATEGORY_COLORS = [
+      '#648FFF', '#785EF0', '#DC267F', '#FE6100', '#FFB000',
+      '#4BC17E', '#B00020', '#00D3FF', '#FFEBA1', '#000000'
+  ];
+  var MAX_CATEGORIES = CATEGORY_COLORS.length; // 10
+  var categories = [];          // { id, name, colorIndex, visible }
+  var nextCategoryId = 1;
+  var defaultCategoryId = null; // the starting "General" category
+  // Remembers a node's category when the edit menu opens so Cancel can revert.
+  var editOriginalCategoryId = null;
+
   var that=this;
 
   init();
@@ -138,13 +153,13 @@ Drawing.SimpleGraph = function(options) {
           clicked: function(obj) {
               if(checking) return;      // node creation is disabled during checking
               var sourceNode = obj._graphNode;
-              if(sourceNode) {          // ignore clicks on labels/edges
+              if(sourceNode && isNodeVisible(sourceNode)) { // ignore labels/edges/hidden
                   addNodeToGraph(sourceNode);
               }
           },
           rightClicked: function(obj) {
               var node = obj._graphNode;
-              if(node) showEditPopup(node);
+              if(node && isNodeVisible(node)) showEditPopup(node);
           }
       });
 
@@ -195,8 +210,10 @@ Drawing.SimpleGraph = function(options) {
       document.body.appendChild( info );
     }
 
+      initCategories();
       createEditPopup();
       setupCheckingUI();
+      setupCategoryUI();
   }
 
 
@@ -283,7 +300,14 @@ Drawing.SimpleGraph = function(options) {
    *  Create a node object and add it to the scene.
    */
   function drawNode(node) {
-    var draw_object = new THREE.Mesh( geometry, new THREE.MeshBasicMaterial( {  color: Math.random() * 0xe0e0e0, opacity: 0.8 } ) );
+    // Every node belongs to exactly one category; default new ones to the
+    // starting category if unassigned (req 2).
+    if(node.data.categoryId === undefined || !getCategory(node.data.categoryId)) {
+      node.data.categoryId = defaultCategoryId;
+    }
+    var visible = isNodeVisible(node);
+
+    var draw_object = new THREE.Mesh( geometry, new THREE.MeshBasicMaterial( { color: categoryColor(node.data.categoryId), opacity: 0.8 } ) );
     var label_object;
 
     if(that.show_labels) {
@@ -294,6 +318,7 @@ Drawing.SimpleGraph = function(options) {
       }
       node.data.label_object = label_object;
       label_object._graphNode = node;
+      label_object.visible = visible;
       scene.add( node.data.label_object );
     }
 
@@ -307,6 +332,8 @@ Drawing.SimpleGraph = function(options) {
 
     node.data.draw_object = draw_object;
     draw_object._graphNode = node;
+    draw_object.visible = visible;
+    draw_object.currentHex = categoryColor(node.data.categoryId);
     node.position = draw_object.position;
     scene.add( node.data.draw_object );
   }
@@ -332,6 +359,9 @@ Drawing.SimpleGraph = function(options) {
 
       geometries.push(tmp_geo);
       edgeObjects.push({ source: source, target: target, line: line, geo: tmp_geo });
+
+      // An edge is only visible when both of its endpoints are visible (req 3).
+      line.visible = isNodeVisible(source) && isNodeVisible(target);
 
       scene.add( line );
   }
@@ -397,6 +427,8 @@ Drawing.SimpleGraph = function(options) {
                 var dist = camera.position.distanceTo(node.data.draw_object.position);
                 var t = (dist - minDist) / range;
                 node.data.label_object.material.opacity = 1.0 - (t * 0.7);
+                // Keep label visibility in sync with the node's category (req 3).
+                node.data.label_object.visible = isNodeVisible(node);
             } else {
                 var label_object;
                 if (node.data.title !== undefined) {
@@ -405,6 +437,7 @@ Drawing.SimpleGraph = function(options) {
                     label_object = new THREE.Label(node.id, {fontFamily: that.label_font_family, fontSize: that.label_font_size});
                 }
                 node.data.label_object = label_object;
+                label_object.visible = isNodeVisible(node);
                 scene.add(node.data.label_object);
                 label_object._graphNode = node;
             }
@@ -435,22 +468,32 @@ Drawing.SimpleGraph = function(options) {
 
     function createEditPopup() {
         document.getElementById('edit-overlay').addEventListener('click', function(e) {
-            if(e.target === this) closeEditPopup();
+            if(e.target === this) closeEditPopup(false);
         });
-        document.getElementById('edit-cancel').addEventListener('click', closeEditPopup);
+        document.getElementById('edit-cancel').addEventListener('click', function() { closeEditPopup(false); });
         document.getElementById('edit-save').addEventListener('click', saveEditPopup);
         document.getElementById('edit-label').addEventListener('keydown', function(e) {
             if(e.key === 'Enter') saveEditPopup();
-            if(e.key === 'Escape') closeEditPopup();
+            if(e.key === 'Escape') closeEditPopup(false);
         });
         document.getElementById('edit-description').addEventListener('keydown', function(e) {
-            if(e.key === 'Escape') closeEditPopup();
+            if(e.key === 'Escape') closeEditPopup(false);
         });
+        // Live colour preview when the category is changed in the dropdown (req 4).
+        var catSel = document.getElementById('edit-category');
+        if(catSel) {
+            catSel.addEventListener('change', function() {
+                if(editingNode && this.value !== '') {
+                    assignCategory(editingNode, parseInt(this.value, 10));
+                }
+            });
+        }
     }
 
 
     function showEditPopup(node) {
         editingNode = node;
+        editOriginalCategoryId = node.data.categoryId; // so Cancel can revert (req 4)
         // Pause an in-progress checking session while editing (req 5). If a
         // connection question was on screen, remember to restore it on close.
         if(checking && checking.awaitingAnswer) {
@@ -460,13 +503,20 @@ Drawing.SimpleGraph = function(options) {
         }
         document.getElementById('edit-label').value = node.data.title || node.id;
         document.getElementById('edit-description').value = node.data.description || '';
+        populateCategoryDropdown(node.data.categoryId);
         document.getElementById('edit-overlay').style.display = 'flex';
         document.getElementById('edit-label').focus();
         document.getElementById('edit-label').select();
     }
 
-    function closeEditPopup() {
+    function closeEditPopup(commit) {
+        // On Cancel/close (commit !== true) revert any live category preview (req 4).
+        if(commit !== true && editingNode && editOriginalCategoryId !== null &&
+           editingNode.data.categoryId !== editOriginalCategoryId) {
+            assignCategory(editingNode, editOriginalCategoryId);
+        }
         editingNode = null;
+        editOriginalCategoryId = null;
         document.getElementById('edit-overlay').style.display = 'none';
         updateQueueUI();
         // Resume the checking session that was paused for editing (req 5).
@@ -486,8 +536,11 @@ Drawing.SimpleGraph = function(options) {
         if(!editingNode) return;
         var newLabel = document.getElementById('edit-label').value.trim() || String(editingNode.id);
         editingNode.data.description = document.getElementById('edit-description').value;
+        // Persist the selected category (colour was already applied live, req 4).
+        var sel = document.getElementById('edit-category');
+        if(sel && sel.value !== '') assignCategory(editingNode, parseInt(sel.value, 10));
         updateNodeLabel(editingNode, newLabel);
-        closeEditPopup();
+        closeEditPopup(true);
     }
 
     function updateNodeLabel(node, newTitle) {
@@ -501,6 +554,7 @@ Drawing.SimpleGraph = function(options) {
         if(that.show_labels) {
             var label_object = new THREE.Label(newTitle, {fontFamily: that.label_font_family, fontSize: that.label_font_size});
             label_object._graphNode = node;
+            label_object.visible = isNodeVisible(node);
             node.data.label_object = label_object;
             scene.add(label_object);
         }
@@ -542,8 +596,207 @@ Drawing.SimpleGraph = function(options) {
       areConnected: function(a, b) { return areConnected(a, b); },
       getGraph: function() { return graph; },
       getChecking: function() { return checking; },
-      getEdges: function() { return edgeObjects; }
+      getEdges: function() { return edgeObjects; },
+      addCategory: function(name) { return addCategory(name); },
+      toggleCategory: function(id) { var c = getCategory(id); if(c) toggleCategory(c); return c; },
+      assignCategory: function(node, id) { assignCategory(node, id); },
+      getCategories: function() { return categories; },
+      isNodeVisible: function(node) { return isNodeVisible(node); }
   };
+
+  // ==========================================================================
+  //  Category system (node colours + visibility) - added feature
+  // ==========================================================================
+
+  /** Creates the starting "General" category (req: start with one default). */
+  function initCategories() {
+      categories = [];
+      nextCategoryId = 1;
+      var c = { id: nextCategoryId++, name: 'General', colorIndex: 0, visible: true };
+      categories.push(c);
+      defaultCategoryId = c.id;
+  }
+
+  function getCategory(id) {
+      for(var i = 0; i < categories.length; i++) {
+          if(categories[i].id === id) return categories[i];
+      }
+      return null;
+  }
+
+  /** Resolves the colour (hex int) for a node's category, with a safe fallback. */
+  function categoryColor(id) {
+      var cat = getCategory(id);
+      var idx = cat ? cat.colorIndex : 0;
+      var hex = CATEGORY_COLORS[idx] || CATEGORY_COLORS[0];
+      return parseInt(hex.replace('#', '0x'), 16);
+  }
+
+  /** A node is visible when its category is visible (missing category => visible). */
+  function isNodeVisible(node) {
+      if(!node || !node.data) return true;
+      var cat = getCategory(node.data.categoryId);
+      if(!cat) return true;
+      return cat.visible !== false;
+  }
+
+  /** Adds a new category if under the limit; colour follows creation order. */
+  function addCategory(name) {
+      if(categories.length >= MAX_CATEGORIES) return null;
+      var c = {
+          id: nextCategoryId++,
+          name: name || ('Category ' + (categories.length + 1)),
+          colorIndex: categories.length,
+          visible: true
+      };
+      categories.push(c);
+      return c;
+  }
+
+  /** Assigns a node to a category and refreshes its colour + visibility. */
+  function assignCategory(node, catId) {
+      if(!node || !node.data) return;
+      if(!getCategory(catId)) return;
+      node.data.categoryId = catId;
+      applyNodeColor(node);
+      applyVisibility();
+  }
+
+  /** Updates a node's draw colour (and the hover-restore hex). */
+  function applyNodeColor(node) {
+      if(!node || !node.data || !node.data.draw_object) return;
+      var hex = categoryColor(node.data.categoryId);
+      node.data.draw_object.material.color.setHex(hex);
+      node.data.draw_object.currentHex = hex;
+  }
+
+  /** Pushes category visibility onto every node, label and edge (visual only). */
+  function applyVisibility() {
+      graph.nodes.forEach(function(n) {
+          var vis = isNodeVisible(n);
+          if(n.data.draw_object) n.data.draw_object.visible = vis;
+          if(n.data.label_object) n.data.label_object.visible = vis;
+      });
+      edgeObjects.forEach(function(eo) {
+          if(eo && eo.line && eo.source && eo.target) {
+              eo.line.visible = isNodeVisible(eo.source) && isNodeVisible(eo.target);
+          }
+      });
+  }
+
+  /** Toggles a category's visibility and refreshes UI (positions stay put). */
+  function toggleCategory(cat) {
+      if(!cat) return;
+      cat.visible = (cat.visible === false);
+      applyVisibility();
+      renderCategoryBar();
+      updateQueueUI();
+  }
+
+  /** Fills the edit-popup category <select>. */
+  function populateCategoryDropdown(selectedId) {
+      var sel = document.getElementById('edit-category');
+      if(!sel) return;
+      sel.innerHTML = '';
+      categories.forEach(function(c) {
+          var opt = document.createElement('option');
+          opt.value = c.id;
+          opt.textContent = c.name;
+          if(c.id === selectedId) opt.selected = true;
+          sel.appendChild(opt);
+      });
+  }
+
+  /** Builds the bottom paint-swatch tab bar. */
+  function renderCategoryBar() {
+      var tabs = document.getElementById('category-tabs');
+      if(!tabs) return;
+      tabs.innerHTML = '';
+      categories.forEach(function(c) {
+          var tab = document.createElement('div');
+          tab.className = 'cat-tab' + (c.visible === false ? ' cat-disabled' : '');
+          tab.title = (c.visible === false ? 'Show "' : 'Hide "') + c.name + '" (double-click to rename)';
+
+          var sw = document.createElement('span');
+          sw.className = 'cat-color';
+          sw.style.background = CATEGORY_COLORS[c.colorIndex] || CATEGORY_COLORS[0];
+          tab.appendChild(sw);
+
+          var nm = document.createElement('span');
+          nm.className = 'cat-name';
+          nm.textContent = c.name;
+          tab.appendChild(nm);
+
+          tab.addEventListener('click', function(e) {
+              if(tab.getAttribute('data-editing') === '1') return;
+              toggleCategory(c);
+          });
+          // double-click to rename (mirrors the project rename pattern)
+          tab.addEventListener('dblclick', function(e) {
+              e.stopPropagation();
+              startCategoryRename(tab, nm, c);
+          });
+
+          tabs.appendChild(tab);
+      });
+
+      var addBtn = document.getElementById('add-category-btn');
+      if(addBtn) addBtn.style.display = (categories.length >= MAX_CATEGORIES) ? 'none' : '';
+  }
+
+  /** Inline rename of a category swatch tab. */
+  function startCategoryRename(tab, nameSpan, cat) {
+      tab.setAttribute('data-editing', '1');
+      var input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'cat-rename-input';
+      input.value = cat.name;
+      nameSpan.style.display = 'none';
+      tab.appendChild(input);
+      input.focus();
+      input.select();
+
+      function commit() {
+          var v = input.value.trim();
+          if(v) { cat.name = v; }
+          finish();
+      }
+      function finish() {
+          tab.removeAttribute('data-editing');
+          if(input.parentNode) input.parentNode.removeChild(input);
+          nameSpan.style.display = '';
+          renderCategoryBar();
+          // keep the edit-popup dropdown labels in sync if it's open
+          var sel = document.getElementById('edit-category');
+          if(sel && editingNode) populateCategoryDropdown(editingNode.data.categoryId);
+      }
+      input.addEventListener('click', function(e){ e.stopPropagation(); });
+      input.addEventListener('keydown', function(e) {
+          if(e.key === 'Enter') { e.preventDefault(); commit(); }
+          else if(e.key === 'Escape') { e.preventDefault(); finish(); }
+      });
+      input.addEventListener('blur', commit);
+  }
+
+  /** Wires the "+ Category" button and renders the initial bar. */
+  function setupCategoryUI() {
+      var addBtn = document.getElementById('add-category-btn');
+      if(addBtn) {
+          addBtn.addEventListener('click', function() {
+              var c = addCategory();
+              if(!c) return;
+              renderCategoryBar();
+              // immediately let the user rename the freshly-created category
+              var tabs = document.getElementById('category-tabs');
+              if(tabs && tabs.lastChild) {
+                  var tab = tabs.lastChild;
+                  var nm = tab.querySelector('.cat-name');
+                  if(nm) startCategoryRename(tab, nm, c);
+              }
+          });
+      }
+      renderCategoryBar();
+  }
 
   // ==========================================================================
   //  Node tracking, checking-against mode and the queue UI (added features)
@@ -568,7 +821,8 @@ Drawing.SimpleGraph = function(options) {
   }
 
   function otherExistingNodes(node) {
-      return graph.nodes.filter(function(n) { return n !== node; });
+      // Only VISIBLE nodes participate in checking / queue (req: check against visible only).
+      return graph.nodes.filter(function(n) { return n !== node && isNodeVisible(n); });
   }
 
   function checkedCount(node) {
@@ -702,6 +956,7 @@ Drawing.SimpleGraph = function(options) {
   function startChecking(node) {
       if(checking) return;
       if(!nodeExists(node)) return;
+      if(!isNodeVisible(node)) return;   // can't check a hidden node (req: visible only)
       var targets = uncheckedTargets(node);
       if(targets.length === 0) { updateQueueUI(); return; }
 
@@ -846,7 +1101,7 @@ Drawing.SimpleGraph = function(options) {
       if(!listEl) return;
 
       var items = queueOrder.filter(function(n) {
-          return nodeExists(n) && needsChecking(n);
+          return nodeExists(n) && isNodeVisible(n) && needsChecking(n);
       });
 
       var countEl = document.getElementById('queue-count');
@@ -854,7 +1109,8 @@ Drawing.SimpleGraph = function(options) {
 
       // Overall progress across the whole graph (checked pairs / possible pairs).
       var totalPairs = 0, checkedPairs = 0;
-      var nodes = graph.nodes;
+      // Only count pairs between VISIBLE nodes (req: progress reflects visible only).
+      var nodes = graph.nodes.filter(function(n) { return isNodeVisible(n); });
       for(var a = 0; a < nodes.length; a++) {
           for(var b = a + 1; b < nodes.length; b++) {
               totalPairs++;
