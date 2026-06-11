@@ -99,6 +99,14 @@ Drawing.SimpleGraph = function(options) {
   // Remembers a node's category when the edit menu opens so Cancel can revert.
   var editOriginalCategoryId = null;
 
+  // ---- Persistence / project state -----------------------------------------
+  // When true, mutation events are NOT reported to the host (used while a
+  // project is being loaded/rebuilt so we don't trigger redundant auto-saves).
+  var saveSuspended = false;
+  // Tracks the force-directed layout settling so we can auto-save the FINAL
+  // node positions once physics comes to rest (finished: false -> true).
+  var layoutWasSettling = false;
+
   var that=this;
 
   init();
@@ -390,8 +398,14 @@ Drawing.SimpleGraph = function(options) {
     if(!graph.layout.finished && !physicsFrozen) {
       info_text.calc = "<span style='color: red'>Calculating layout...</span>";
       graph.layout.generate();
+      layoutWasSettling = true;
     } else {
       info_text.calc = "";
+      // The layout just came to rest: persist the FINAL positions once.
+      if(layoutWasSettling) {
+        layoutWasSettling = false;
+        notifyChange();
+      }
     }
 
     // Update position of lines (edges)
@@ -561,6 +575,7 @@ Drawing.SimpleGraph = function(options) {
             scene.add(label_object);
         }
         renderNodeTree();   // node title changed -> refresh the tree label
+        notifyChange();     // title/description/category edits are persisted
     }
 
   /**
@@ -587,6 +602,229 @@ Drawing.SimpleGraph = function(options) {
     graph.layout.stop_calculating();
   };
 
+  // ==========================================================================
+  //  Persistence: serialize / load / clear / new project (added feature)
+  // ==========================================================================
+
+  /**
+   *  Public hook the host page (index.html) sets to be notified whenever the
+   *  graph changes, so it can debounce-save the active project. Default no-op.
+   */
+  this.onChange = null;
+
+  function notifyChange() {
+      if(saveSuspended) return;
+      if(typeof that.onChange === 'function') {
+          try { that.onChange(); } catch(e) { /* never let saving break the app */ }
+      }
+  }
+
+  function round2(v) { return Math.round((+v || 0) * 100) / 100; }
+
+  function maxId(arr) {
+      var m = 0;
+      arr.forEach(function(x) { if(x.id > m) m = x.id; });
+      return m;
+  }
+
+  /**
+   *  Serializes the entire current graph (categories, nodes, edges, check
+   *  status, counters) into a plain, human-readable, JSON-friendly object.
+   */
+  function serializeState() {
+      var cats = categories.map(function(c) {
+          return {
+              id: c.id,
+              name: c.name,
+              colorIndex: c.colorIndex,
+              color: CATEGORY_COLORS[c.colorIndex] || CATEGORY_COLORS[0],
+              visible: c.visible !== false,
+              expanded: c.expanded !== false
+          };
+      });
+
+      var nodeList = graph.nodes.map(function(n) {
+          var pos = n.data.draw_object ? n.data.draw_object.position : (n.position || { x: 0, y: 0, z: 0 });
+          var checked = [];
+          if(n.data.checkedAgainst) {
+              for(var k in n.data.checkedAgainst) {
+                  if(n.data.checkedAgainst[k]) checked.push(isNaN(+k) ? k : +k);
+              }
+          }
+          return {
+              id: n.id,
+              title: (n.data.title !== undefined) ? n.data.title : ("Node " + n.id),
+              description: n.data.description || "",
+              categoryId: (n.data.categoryId !== undefined && n.data.categoryId !== null) ? n.data.categoryId : defaultCategoryId,
+              position: { x: round2(pos.x), y: round2(pos.y), z: round2(pos.z) },
+              checkedAgainst: checked
+          };
+      });
+
+      var edgeList = edgeObjects.map(function(e) {
+          return { source: e.source.id, target: e.target.id };
+      });
+
+      return {
+          counters: {
+              nextNodeId: nextNodeId,
+              nextCategoryId: nextCategoryId,
+              defaultCategoryId: defaultCategoryId
+          },
+          categories: cats,
+          nodes: nodeList,
+          edges: edgeList
+      };
+  }
+
+  /** Removes every node/label/edge from the scene and resets all collections. */
+  function clearGraphState() {
+      edgeObjects.forEach(function(e) {
+          if(e.line) {
+              scene.remove(e.line);
+              if(e.line.geometry && e.line.geometry.dispose) e.line.geometry.dispose();
+          }
+      });
+      graph.nodes.forEach(function(n) {
+          if(n.data.draw_object) scene.remove(n.data.draw_object);
+          if(n.data.label_object) scene.remove(n.data.label_object);
+      });
+
+      graph.nodes.length = 0;
+      graph.nodeSet = {};
+      graph.edges.length = 0;
+      geometries.length = 0;
+      edgeObjects.length = 0;
+      allNodesEver.length = 0;
+      queueOrder.length = 0;
+      categories.length = 0;
+
+      checking = null;
+      editingNode = null;
+      activeTween = null;
+      physicsFrozen = false;
+
+      var banner = document.getElementById('checking-banner');
+      if(banner) banner.style.display = 'none';
+      hideConnectionOverlay();
+      var overlay = document.getElementById('edit-overlay');
+      if(overlay) overlay.style.display = 'none';
+  }
+
+  /**
+   *  Rebuilds the graph from a serialized state object (see serializeState).
+   *  Positions are restored exactly and the layout is frozen so nothing drifts.
+   */
+  function loadState(data) {
+      if(!data) return;
+      saveSuspended = true;
+      try {
+          clearGraphState();
+
+          // ---- categories ----
+          if(Array.isArray(data.categories) && data.categories.length) {
+              categories = data.categories.map(function(c, i) {
+                  return {
+                      id: c.id,
+                      name: c.name || ('Category ' + (i + 1)),
+                      colorIndex: (typeof c.colorIndex === 'number') ? c.colorIndex : i,
+                      visible: c.visible !== false,
+                      expanded: c.expanded !== false
+                  };
+              });
+          } else {
+              initCategories();
+          }
+
+          // ---- counters ----
+          var counters = data.counters || {};
+          defaultCategoryId = (counters.defaultCategoryId != null) ? counters.defaultCategoryId
+                              : (categories[0] ? categories[0].id : null);
+          if(!getCategory(defaultCategoryId) && categories[0]) defaultCategoryId = categories[0].id;
+          nextCategoryId = counters.nextCategoryId || (maxId(categories) + 1);
+
+          // ---- nodes (drawn first so edges can reference their positions) ----
+          var maxNodeId = -1;
+          (data.nodes || []).forEach(function(nd) {
+              var node = new GRAPHVIS.Node(nd.id);
+              node.data.title = (nd.title !== undefined) ? nd.title : ("Node " + nd.id);
+              node.data.description = nd.description || "";
+              node.data.categoryId = (nd.categoryId != null && getCategory(nd.categoryId)) ? nd.categoryId : defaultCategoryId;
+              if(!graph.addNode(node)) return;
+              drawNode(node);
+              var p = nd.position || { x: 0, y: 0, z: 0 };
+              node.data.draw_object.position.set(p.x || 0, p.y || 0, p.z || 0);
+              registerNode(node);
+              if(nd.id > maxNodeId) maxNodeId = nd.id;
+          });
+
+          // ---- restore check status once all nodes exist ----
+          (data.nodes || []).forEach(function(nd) {
+              var node = graph.nodeSet[nd.id];
+              if(!node) return;
+              node.data.checkedAgainst = {};
+              (nd.checkedAgainst || []).forEach(function(otherId) {
+                  node.data.checkedAgainst[otherId] = true;
+              });
+          });
+
+          nextNodeId = counters.nextNodeId || (maxNodeId + 1);
+          if(nextNodeId <= maxNodeId) nextNodeId = maxNodeId + 1;
+
+          // ---- edges ----
+          (data.edges || []).forEach(function(ed) {
+              var s = graph.nodeSet[ed.source], t = graph.nodeSet[ed.target];
+              if(s && t) {
+                  if(graph.addEdge(s, t)) drawEdge(s, t);
+              }
+          });
+
+          // Freeze the layout so the restored positions stay exactly as saved.
+          relayout();
+          if(graph.layout) graph.layout.finished = true;
+
+          info_text.nodes = "Nodes " + graph.nodes.length;
+          info_text.edges = "Edges " + graph.edges.length;
+
+          applyVisibility();
+          renderCategoryBar();
+          renderNodeTree();
+          updateQueueUI();
+      } finally {
+          saveSuspended = false;
+      }
+  }
+
+  /** Resets to a brand-new project: one "Start" node and a single "General" category. */
+  function newProject() {
+      saveSuspended = true;
+      try {
+          clearGraphState();
+          initCategories();
+          nextNodeId = 9999;
+
+          var node = new GRAPHVIS.Node(0);
+          node.data.title = "Start";
+          graph.addNode(node);
+          drawNode(node);
+          node.data.draw_object.position.set(0, 0, 0);
+          registerNode(node);
+
+          relayout();
+          if(graph.layout) graph.layout.finished = true;
+
+          info_text.nodes = "Nodes " + graph.nodes.length;
+          info_text.edges = "Edges " + graph.edges.length;
+
+          applyVisibility();
+          renderCategoryBar();
+          renderNodeTree();
+          updateQueueUI();
+      } finally {
+          saveSuspended = false;
+      }
+  }
+
   // Public API for the checking workflow (also handy for scripting/automation).
   this.startChecking = function(node) { startChecking(node); };
   this.api = {
@@ -606,7 +844,12 @@ Drawing.SimpleGraph = function(options) {
       getCategories: function() { return categories; },
       isNodeVisible: function(node) { return isNodeVisible(node); },
       flyToNode: function(node, cb) { flyToNode(node, cb); },
-      renderNodeTree: function() { renderNodeTree(); }
+      renderNodeTree: function() { renderNodeTree(); },
+      // ---- project persistence (added: multi-project system) ----
+      serializeProject: function() { return serializeState(); },
+      loadProject: function(data) { loadState(data); },
+      newProject: function() { newProject(); },
+      getColors: function() { return CATEGORY_COLORS.slice(); }
   };
 
   // ==========================================================================
@@ -656,6 +899,7 @@ Drawing.SimpleGraph = function(options) {
           expanded: true
       };
       categories.push(c);
+      notifyChange();
       return c;
   }
 
@@ -667,6 +911,7 @@ Drawing.SimpleGraph = function(options) {
       applyNodeColor(node);
       applyVisibility();
       renderNodeTree();   // node moved to a different category branch
+      notifyChange();
   }
 
   /** Updates a node's draw colour (and the hover-restore hex). */
@@ -699,6 +944,7 @@ Drawing.SimpleGraph = function(options) {
       renderCategoryBar();
       updateQueueUI();
       renderNodeTree();   // reflect the hidden/visible styling in the tree
+      notifyChange();
   }
 
   /** Fills the edit-popup category <select>. */
@@ -772,7 +1018,7 @@ Drawing.SimpleGraph = function(options) {
 
       function commit() {
           var v = input.value.trim();
-          if(v) { cat.name = v; }
+          if(v) { cat.name = v; notifyChange(); }
           finish();
       }
       function finish() {
@@ -898,6 +1144,7 @@ Drawing.SimpleGraph = function(options) {
           rowEl.addEventListener('click', function() {
               cat.expanded = !cat.expanded;
               li.classList.toggle('expanded', cat.expanded);
+              notifyChange();   // persist expand/collapse state
           });
 
           li.appendChild(rowEl);
@@ -1169,6 +1416,7 @@ Drawing.SimpleGraph = function(options) {
       var active = checking.active;
       var target = checking.targets[checking.index];
       markChecked(active, target);
+      notifyChange();   // "checked against" status changed -> persist it
 
       if(yes) {
           // Create a connecting node between the two and queue it (req 3).

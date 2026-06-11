@@ -198,6 +198,81 @@
         }
         #add-project-btn:hover { border-color: #0884F7; color: #0884F7; }
 
+        /* ---- Projects: collapsible header + active state + import/export ---- */
+        #projects-header {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            cursor: pointer;
+            user-select: none;
+        }
+        #projects-toggle {
+            font-size: 9px;
+            color: #424242;
+            transition: transform 0.15s;
+            display: inline-block;
+        }
+        #projects-section.collapsed #projects-toggle { transform: rotate(-90deg); }
+        #projects-section.collapsed #projects-body { display: none; }
+        #active-project-label {
+            margin-left: auto;
+            font-size: 9px;
+            color: #0884F7;
+            text-transform: none;
+            letter-spacing: 0;
+            max-width: 95px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .project-item.active {
+            border-left: 3px solid #0884F7;
+            background: rgba(8, 132, 247, 0.12);
+            padding-left: 4px;
+        }
+        .project-item.active .project-name { font-weight: bold; color: #0884F7; }
+
+        .btn-dup { background: #424242; color: #E1E1E1; }
+        .btn-dup:hover { background: #4BC17E; color: #E1E1E1; }
+
+        #project-io { display: flex; gap: 6px; margin-top: 6px; }
+        .io-btn {
+            flex: 1;
+            font-family: 'OpenDyslexicCanvas', Arial;
+            padding: 5px;
+            background: transparent;
+            border: 1px dashed #424242;
+            color: #424242;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 11px;
+            transition: border-color 0.15s, color 0.15s;
+        }
+        .io-btn:hover { border-color: #0884F7; color: #0884F7; }
+
+        /* ---- Save / load toast ---- */
+        #toast {
+            position: fixed;
+            bottom: 70px;
+            left: 50%;
+            transform: translateX(-50%) translateY(20px);
+            background: #424242;
+            color: #E1E1E1;
+            font-family: 'OpenDyslexicCanvas', Arial;
+            font-size: 12px;
+            padding: 8px 16px;
+            border-radius: 6px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.3);
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.25s, transform 0.25s;
+            z-index: 2000;
+        }
+        #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+        #toast.ok { border-left: 4px solid #4BC17E; }
+        #toast.err { border-left: 4px solid #B00020; }
+
         /* ---- Left-panel node tree ---- */
         #panel-bottom {
             flex: 1;
@@ -626,9 +701,20 @@
 
 <div id="left-panel">
     <div id="projects-section">
-        <div id="projects-header">Projects</div>
-        <ul id="project-list"></ul>
-        <button id="add-project-btn">+ Add Project</button>
+        <div id="projects-header" title="Show / hide projects">
+            <span id="projects-toggle">▾</span>
+            <span id="projects-title">Projects</span>
+            <span id="active-project-label"></span>
+        </div>
+        <div id="projects-body">
+            <ul id="project-list"></ul>
+            <button id="add-project-btn">+ Add Project</button>
+            <div id="project-io">
+                <button id="export-project-btn" class="io-btn" title="Export the active project to a .allways.json file">⭳ Export</button>
+                <button id="import-project-btn" class="io-btn" title="Import a project from a .allways.json file">⭱ Import</button>
+            </div>
+            <input type="file" id="import-file-input" accept=".json,.allways.json,application/json" style="display:none">
+        </div>
     </div>
     <div id="panel-bottom">
         <div id="tree-header">Nodes</div>
@@ -678,107 +764,376 @@
     </div>
 </div>
 
+<div id="toast"></div>
+
 <script>
-    const STORAGE_KEY = 'allways_projects';
+    /* ============================================================
+     *  Allways multi-project manager (hybrid browser storage)
+     *  - allways_index            : { activeId, projects:[{id,name,created,modified}] }
+     *  - allways_project_<id>     : full serialized graph state
+     *  - allways_projects_collapsed : '1' | '0'
+     *  Each project is an independent graph (nodes, edges, categories,
+     *  check status). Switching projects swaps the whole graph.
+     * ============================================================ */
+    (function () {
+        const INDEX_KEY    = 'allways_index';
+        const PROJ_PREFIX  = 'allways_project_';
+        const COLLAPSE_KEY = 'allways_projects_collapsed';
+        const SAVE_DEBOUNCE = 600;
 
-    function loadProjects() {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (raw) return JSON.parse(raw);
-        const defaults = [{ id: 'default', name: 'Default Project' }];
-        saveProjects(defaults);
-        return defaults;
-    }
+        let api = null;            // window.drawing.api once ready
+        let activeId = null;       // currently loaded project id
+        let saveTimer = null;
+        let pendingDelete = null;  // project awaiting delete confirmation
 
-    function saveProjects(projects) {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(projects));
-    }
+        // ---- storage helpers --------------------------------------------------
+        function uid() {
+            return 'p_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+        }
+        function nowISO() { return new Date().toISOString(); }
 
-    function renderProjects() {
-        const projects = loadProjects();
-        const list = document.getElementById('project-list');
-        list.innerHTML = '';
-        projects.forEach(p => {
-            const li = document.createElement('li');
-            li.className = 'project-item';
-            li.dataset.id = p.id;
-            li.innerHTML = `
-      <span class="project-name" title="${p.name}">${p.name}</span>
-      <button class="btn-small btn-rename">✎</button>
-      <button class="btn-small btn-delete">✕</button>
-    `;
-            li.querySelector('.btn-rename').addEventListener('click', () => startRename(li, p));
-            li.querySelector('.btn-delete').addEventListener('click', () => confirmDelete(p));
-            list.appendChild(li);
-        });
-    }
+        function loadIndex() {
+            try { const raw = localStorage.getItem(INDEX_KEY); if (raw) return JSON.parse(raw); } catch (e) {}
+            return { activeId: null, projects: [] };
+        }
+        function saveIndex(idx) {
+            try { localStorage.setItem(INDEX_KEY, JSON.stringify(idx)); } catch (e) { toast('Storage full — save failed', 'err'); }
+        }
+        function loadProjectState(id) {
+            try { const raw = localStorage.getItem(PROJ_PREFIX + id); return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
+        }
+        function saveProjectState(id, state) {
+            try { localStorage.setItem(PROJ_PREFIX + id, JSON.stringify(state)); return true; }
+            catch (e) { toast('Storage full — save failed', 'err'); return false; }
+        }
+        function deleteProjectState(id) { localStorage.removeItem(PROJ_PREFIX + id); }
 
-    function startRename(li, project) {
-        const nameSpan = li.querySelector('.project-name');
-        const renameBtn = li.querySelector('.btn-rename');
+        // ---- toast ------------------------------------------------------------
+        let toastTimer = null;
+        function toast(msg, kind) {
+            const el = document.getElementById('toast');
+            if (!el) return;
+            el.textContent = msg;
+            el.className = 'show ' + (kind || 'ok');
+            clearTimeout(toastTimer);
+            toastTimer = setTimeout(function () { el.className = (kind || 'ok'); }, 1600);
+        }
 
-        const input = document.createElement('input');
-        input.className = 'project-name-input';
-        input.value = project.name;
+        // ---- saving -----------------------------------------------------------
+        function saveNow() {
+            if (!activeId || !api) return;
+            const state = api.serializeProject();
+            if (!saveProjectState(activeId, state)) return;
+            const idx = loadIndex();
+            const p = idx.projects.find(function (x) { return x.id === activeId; });
+            if (p) { p.modified = nowISO(); saveIndex(idx); }
+        }
+        // Debounced auto-save, wired to the graph's onChange hook.
+        function scheduleSave() {
+            if (!activeId || !api) return;
+            clearTimeout(saveTimer);
+            saveTimer = setTimeout(function () {
+                saveNow();
+                toast('Saved', 'ok');
+            }, SAVE_DEBOUNCE);
+        }
 
-        const saveBtn = document.createElement('button');
-        saveBtn.className = 'btn-small btn-save';
-        saveBtn.textContent = '✓';
+        // ---- rendering --------------------------------------------------------
+        function renderProjects() {
+            const idx = loadIndex();
+            const list = document.getElementById('project-list');
+            if (!list) return;
+            list.innerHTML = '';
+            idx.projects.forEach(function (p) {
+                const li = document.createElement('li');
+                li.className = 'project-item' + (p.id === activeId ? ' active' : '');
+                li.dataset.id = p.id;
 
-        nameSpan.replaceWith(input);
-        renameBtn.replaceWith(saveBtn);
-        input.focus();
-        input.select();
+                const name = document.createElement('span');
+                name.className = 'project-name';
+                name.title = p.name + ' — click to open';
+                name.textContent = p.name;
+                name.addEventListener('click', function () { switchProject(p.id); });
 
-        function doSave() {
-            const newName = input.value.trim() || project.name;
-            const projects = loadProjects();
-            const found = projects.find(p => p.id === project.id);
-            if (found) found.name = newName;
-            saveProjects(projects);
+                const dup = document.createElement('button');
+                dup.className = 'btn-small btn-dup';
+                dup.title = 'Duplicate project';
+                dup.textContent = '\u29C9';
+                dup.addEventListener('click', function (e) { e.stopPropagation(); duplicateProject(p.id); });
+
+                const ren = document.createElement('button');
+                ren.className = 'btn-small btn-rename';
+                ren.title = 'Rename project';
+                ren.textContent = '\u270E';
+                ren.addEventListener('click', function (e) { e.stopPropagation(); startRename(li, p); });
+
+                const del = document.createElement('button');
+                del.className = 'btn-small btn-delete';
+                del.title = 'Delete project';
+                del.textContent = '\u2715';
+                del.addEventListener('click', function (e) { e.stopPropagation(); confirmDelete(p); });
+
+                li.appendChild(name);
+                li.appendChild(dup);
+                li.appendChild(ren);
+                li.appendChild(del);
+                list.appendChild(li);
+            });
+
+            const lbl = document.getElementById('active-project-label');
+            if (lbl) {
+                const act = idx.projects.find(function (x) { return x.id === activeId; });
+                lbl.textContent = act ? act.name : '';
+            }
+        }
+
+        // ---- project operations ----------------------------------------------
+        function switchProject(id) {
+            if (id === activeId || !api) return;
+            saveNow();                              // persist current first
+            const state = loadProjectState(id);
+            activeId = id;
+            const idx = loadIndex();
+            idx.activeId = id; saveIndex(idx);
+            if (state) api.loadProject(state);
+            else { api.newProject(); saveNow(); }   // recover gracefully if missing
+            renderProjects();
+            const p = idx.projects.find(function (x) { return x.id === id; });
+            toast('Opened "' + (p ? p.name : 'project') + '"', 'ok');
+        }
+
+        function createProject(name) {
+            if (!api) return null;
+            saveNow();                              // persist current first
+            api.newProject();                       // fresh graph: Start node + "General"
+            const id = uid();
+            const stamp = nowISO();
+            saveProjectState(id, api.serializeProject());
+            const idx = loadIndex();
+            idx.projects.push({ id: id, name: name || 'New Project', created: stamp, modified: stamp });
+            idx.activeId = id; saveIndex(idx);
+            activeId = id;
+            renderProjects();
+            return id;
+        }
+
+        function duplicateProject(srcId) {
+            if (!api) return;
+            saveNow();
+            const idx = loadIndex();
+            const src = idx.projects.find(function (x) { return x.id === srcId; });
+            if (!src) return;
+            const state = (srcId === activeId) ? api.serializeProject() : loadProjectState(srcId);
+            if (!state) { toast('Nothing to duplicate', 'err'); return; }
+            const id = uid();
+            const stamp = nowISO();
+            saveProjectState(id, JSON.parse(JSON.stringify(state)));
+            idx.projects.push({ id: id, name: src.name + ' copy', created: stamp, modified: stamp });
+            saveIndex(idx);
+            renderProjects();
+            toast('Duplicated "' + src.name + '"', 'ok');
+        }
+
+        function startRename(li, project) {
+            const nameSpan = li.querySelector('.project-name');
+            if (!nameSpan) return;
+            const input = document.createElement('input');
+            input.className = 'project-name-input';
+            input.value = project.name;
+            nameSpan.replaceWith(input);
+            input.focus();
+            input.select();
+            let done = false;
+            function commit() {
+                if (done) return; done = true;
+                const v = input.value.trim() || project.name;
+                const idx = loadIndex();
+                const f = idx.projects.find(function (x) { return x.id === project.id; });
+                if (f) { f.name = v; f.modified = nowISO(); saveIndex(idx); }
+                renderProjects();
+            }
+            input.addEventListener('keydown', function (e) {
+                if (e.key === 'Enter') { e.preventDefault(); commit(); }
+                else if (e.key === 'Escape') { e.preventDefault(); done = true; renderProjects(); }
+            });
+            input.addEventListener('blur', commit);
+        }
+
+        function confirmDelete(project) {
+            pendingDelete = project;
+            document.getElementById('confirm-name').textContent = project.name;
+            document.getElementById('confirm-overlay').style.display = 'flex';
+        }
+
+        function performDelete() {
+            if (!pendingDelete) return;
+            const delId = pendingDelete.id;
+            const wasActive = (delId === activeId);
+            pendingDelete = null;
+
+            deleteProjectState(delId);
+            let idx = loadIndex();
+            idx.projects = idx.projects.filter(function (x) { return x.id !== delId; });
+            saveIndex(idx);
+
+            if (idx.projects.length === 0) {
+                // Always keep at least one project: start fresh.
+                activeId = null;
+                createProject('My First Project');
+                toast('Project deleted', 'ok');
+                return;
+            }
+            if (wasActive) {
+                const nextId = idx.projects[0].id;
+                activeId = nextId;
+                idx.activeId = nextId; saveIndex(idx);
+                const state = loadProjectState(nextId);
+                if (state) api.loadProject(state); else { api.newProject(); saveNow(); }
+            }
+            renderProjects();
+            toast('Project deleted', 'ok');
+        }
+
+        // ---- export / import --------------------------------------------------
+        function exportActive() {
+            if (!activeId || !api) return;
+            saveNow();
+            const idx = loadIndex();
+            const p = idx.projects.find(function (x) { return x.id === activeId; });
+            const state = api.serializeProject();
+            const out = {
+                allwaysVersion: 1,
+                project: {
+                    name: p ? p.name : 'Untitled',
+                    created: p ? p.created : null,
+                    modified: p ? p.modified : null
+                },
+                counters: state.counters,
+                categories: state.categories,
+                nodes: state.nodes,
+                edges: state.edges
+            };
+            const blob = new Blob([JSON.stringify(out, null, 2)], { type: 'application/json' });
+            const safe = ((p ? p.name : 'project').replace(/[^a-z0-9_-]+/gi, '_').replace(/^_+|_+$/g, '')) || 'project';
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = safe + '.allways.json';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+            toast('Exported "' + (p ? p.name : 'project') + '"', 'ok');
+        }
+
+        function importFile(file) {
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = function (e) {
+                let data;
+                try { data = JSON.parse(e.target.result); }
+                catch (err) { toast('Import failed: not valid JSON', 'err'); return; }
+                if (!data || !Array.isArray(data.nodes) || !Array.isArray(data.categories)) {
+                    toast('Import failed: not an Allways project', 'err');
+                    return;
+                }
+                saveNow();
+                const stateOnly = {
+                    counters: data.counters || {},
+                    categories: data.categories,
+                    nodes: data.nodes,
+                    edges: Array.isArray(data.edges) ? data.edges : []
+                };
+                const meta = data.project || {};
+                const baseName = meta.name || file.name.replace(/\.allways\.json$/i, '').replace(/\.json$/i, '') || 'Imported';
+                const id = uid();
+                const stamp = nowISO();
+                if (!saveProjectState(id, stateOnly)) return;
+                const idx = loadIndex();
+                idx.projects.push({ id: id, name: baseName, created: meta.created || stamp, modified: stamp });
+                idx.activeId = id; saveIndex(idx);
+                activeId = id;
+                api.loadProject(stateOnly);
+                renderProjects();
+                toast('Imported "' + baseName + '"', 'ok');
+            };
+            reader.onerror = function () { toast('Import failed: could not read file', 'err'); };
+            reader.readAsText(file);
+        }
+
+        // ---- collapse ---------------------------------------------------------
+        function setCollapsed(c) {
+            const sec = document.getElementById('projects-section');
+            if (sec) sec.classList.toggle('collapsed', !!c);
+            try { localStorage.setItem(COLLAPSE_KEY, c ? '1' : '0'); } catch (e) {}
+        }
+
+        // ---- wiring + init ----------------------------------------------------
+        function wireControls() {
+            document.getElementById('add-project-btn').addEventListener('click', function () {
+                createProject('New Project');
+                const li = document.getElementById('project-list').lastElementChild;
+                const idx = loadIndex();
+                const p = idx.projects[idx.projects.length - 1];
+                if (li && p) startRename(li, p);
+            });
+            document.getElementById('export-project-btn').addEventListener('click', exportActive);
+            const fileInput = document.getElementById('import-file-input');
+            document.getElementById('import-project-btn').addEventListener('click', function () { fileInput.click(); });
+            fileInput.addEventListener('change', function () {
+                if (fileInput.files && fileInput.files[0]) importFile(fileInput.files[0]);
+                fileInput.value = '';   // allow re-importing the same file
+            });
+            document.getElementById('projects-header').addEventListener('click', function () {
+                const sec = document.getElementById('projects-section');
+                setCollapsed(!sec.classList.contains('collapsed'));
+            });
+            document.getElementById('confirm-cancel').addEventListener('click', function () {
+                pendingDelete = null;
+                document.getElementById('confirm-overlay').style.display = 'none';
+            });
+            document.getElementById('confirm-ok').addEventListener('click', function () {
+                document.getElementById('confirm-overlay').style.display = 'none';
+                performDelete();
+            });
+        }
+
+        function init() {
+            api = window.drawing.api;
+            window.drawing.onChange = scheduleSave;   // auto-save on every graph change
+
+            setCollapsed(localStorage.getItem(COLLAPSE_KEY) === '1');
+
+            let idx = loadIndex();
+            if (!idx.projects || idx.projects.length === 0) {
+                // First run: adopt the auto-created starter graph as the first project.
+                const id = uid();
+                const stamp = nowISO();
+                saveProjectState(id, api.serializeProject());
+                idx = { activeId: id, projects: [{ id: id, name: 'My First Project', created: stamp, modified: stamp }] };
+                saveIndex(idx);
+                activeId = id;
+            } else {
+                activeId = (idx.activeId && idx.projects.find(function (x) { return x.id === idx.activeId; }))
+                    ? idx.activeId : idx.projects[0].id;
+                idx.activeId = activeId; saveIndex(idx);
+                const state = loadProjectState(activeId);
+                if (state) api.loadProject(state);
+                else saveNow();   // no stored state -> capture the current graph
+            }
+
+            wireControls();
             renderProjects();
         }
 
-        saveBtn.addEventListener('click', doSave);
-        input.addEventListener('keydown', e => {
-            if (e.key === 'Enter') doSave();
-            if (e.key === 'Escape') renderProjects();
-        });
-    }
-
-    let pendingDeleteId = null;
-
-    function confirmDelete(project) {
-        pendingDeleteId = project.id;
-        document.getElementById('confirm-name').textContent = project.name;
-        document.getElementById('confirm-overlay').style.display = 'flex';
-    }
-
-    document.getElementById('confirm-cancel').addEventListener('click', () => {
-        pendingDeleteId = null;
-        document.getElementById('confirm-overlay').style.display = 'none';
-    });
-
-    document.getElementById('confirm-ok').addEventListener('click', () => {
-        if (pendingDeleteId) {
-            let projects = loadProjects().filter(p => p.id !== pendingDeleteId);
-            saveProjects(projects);
-            pendingDeleteId = null;
-            renderProjects();
-        }
-        document.getElementById('confirm-overlay').style.display = 'none';
-    });
-
-    document.getElementById('add-project-btn').addEventListener('click', () => {
-        const projects = loadProjects();
-        const newProject = { id: 'proj_' + Date.now(), name: 'New Project' };
-        projects.push(newProject);
-        saveProjects(projects);
-        renderProjects();
-        const newLi = document.getElementById('project-list').lastElementChild;
-        startRename(newLi, newProject);
-    });
-
-    renderProjects();
+        // The graph is created asynchronously (font load), so poll for readiness.
+        (function waitForApi() {
+            if (window.drawing && window.drawing.api && typeof window.drawing.api.serializeProject === 'function') {
+                init();
+            } else {
+                setTimeout(waitForApi, 100);
+            }
+        })();
+    })();
 </script>
 </body>
 </html>
