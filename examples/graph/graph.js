@@ -68,6 +68,22 @@ Drawing.SimpleGraph = function(options) {
 
   var geometries = [];
 
+  // ---- Feature state -------------------------------------------------------
+  // Registry of every node ever created (req 1). Also referenced by each node
+  // as node.data.allNodes so every node holds "a list of all nodes ever created".
+  var allNodesEver = [];
+  // Insertion-ordered list used to render the checking queue.
+  var queueOrder = [];
+  // Tracks all edge line objects so connections can be removed later (req 7).
+  var edgeObjects = []; // { source, target, line, geo }
+  // When true, the force-directed layout is paused (req 3 "freeze physics").
+  var physicsFrozen = false;
+  // Active "checking against" session, or null when idle.
+  var checking = null;
+  // Simple vector tween used for quick camera / node travel transitions.
+  var activeTween = null;
+  var lastFrameTime = Date.now();
+
   var that=this;
 
   init();
@@ -120,6 +136,7 @@ Drawing.SimpleGraph = function(options) {
               }
           },
           clicked: function(obj) {
+              if(checking) return;      // node creation is disabled during checking
               var sourceNode = obj._graphNode;
               if(sourceNode) {          // ignore clicks on labels/edges
                   addNodeToGraph(sourceNode);
@@ -179,6 +196,7 @@ Drawing.SimpleGraph = function(options) {
     }
 
       createEditPopup();
+      setupCheckingUI();
   }
 
 
@@ -192,6 +210,7 @@ Drawing.SimpleGraph = function(options) {
       node.data.title = "Start";
       graph.addNode(node);
       drawNode(node);
+      registerNode(node);
 
       // Pin it to world center
       node.position.x = 0;
@@ -207,18 +226,16 @@ Drawing.SimpleGraph = function(options) {
       graph.layout.init();
       info_text.nodes = "Nodes " + graph.nodes.length;
       info_text.edges = "Edges " + graph.edges.length;
+      updateQueueUI();
   }
 
   /**
   *  Create a node object and add it to the scene by clicking a currently existing node.
   */
   function addNodeToGraph(sourceNode) {
-      var newNode = new GRAPHVIS.Node(nextNodeId++);
-      newNode.data.title = "Node " + newNode.id;
+      var newNode = instantiateNode();
+      if(!newNode) return; // duplicate ID guard
 
-      if(!graph.addNode(newNode)) return; // duplicate ID guard
-
-      drawNode(newNode);
       // Spawn it near the parent so the layout has a sensible starting point
       var jitter = 500;
       newNode.position.x = sourceNode.position.x + (Math.random() - 0.5) * jitter;
@@ -227,17 +244,39 @@ Drawing.SimpleGraph = function(options) {
           newNode.position.z = sourceNode.position.z + (Math.random() - 0.5) * jitter;
       }
 
-
       if(graph.addEdge(sourceNode, newNode)) {
           drawEdge(sourceNode, newNode);
       }
 
+      registerNode(newNode);
+
       // Wake the layout back up so it repositions everyone
-      graph.layout = new Layout.ForceDirected(graph, that.layout_options);
-      graph.layout.init();
+      relayout();
 
       info_text.nodes = "Nodes " + graph.nodes.length;
       info_text.edges  = "Edges " + graph.edges.length;
+
+      updateQueueUI();
+      // Auto-open the edit menu for every newly created node (req 4).
+      showEditPopup(newNode);
+  }
+
+  /**
+   *  Creates a bare GRAPHVIS node, draws it and returns it (without edges).
+   *  Returns null if the id collides (shouldn't happen with the counter).
+   */
+  function instantiateNode() {
+      var newNode = new GRAPHVIS.Node(nextNodeId++);
+      newNode.data.title = "Node " + newNode.id;
+      if(!graph.addNode(newNode)) return null;
+      drawNode(newNode);
+      return newNode;
+  }
+
+  /** Rebuilds the force-directed layout so positions re-settle. */
+  function relayout() {
+      graph.layout = new Layout.ForceDirected(graph, that.layout_options);
+      graph.layout.init();
   }
 
   /**
@@ -277,13 +316,13 @@ Drawing.SimpleGraph = function(options) {
    *  Create an edge object (line) and add it to the scene.
    */
   function drawEdge(source, target) {
-      material = new THREE.LineBasicMaterial({ color: 0x606060 });
+      var material = new THREE.LineBasicMaterial({ color: 0x606060 });
 
       var tmp_geo = new THREE.Geometry();
       tmp_geo.vertices.push(source.data.draw_object.position);
       tmp_geo.vertices.push(target.data.draw_object.position);
 
-      line = new THREE.LineSegments( tmp_geo, material );
+      var line = new THREE.LineSegments( tmp_geo, material );
       line.scale.x = line.scale.y = line.scale.z = 1;
       line.originalScale = 1;
 
@@ -292,6 +331,7 @@ Drawing.SimpleGraph = function(options) {
       line.frustumCulled = false;
 
       geometries.push(tmp_geo);
+      edgeObjects.push({ source: source, target: target, line: line, geo: tmp_geo });
 
       scene.add( line );
   }
@@ -299,6 +339,10 @@ Drawing.SimpleGraph = function(options) {
 
   function animate() {
     requestAnimationFrame( animate );
+    var now = Date.now();
+    var dt = now - lastFrameTime;
+    lastFrameTime = now;
+    stepTween(dt);
     controls.update();
     render();
     if(that.show_info) {
@@ -310,8 +354,8 @@ Drawing.SimpleGraph = function(options) {
   function render() {
     var i, length, node;
 
-    // Generate layout if not finished
-    if(!graph.layout.finished) {
+    // Generate layout if not finished (physics is frozen during checking, req 3)
+    if(!graph.layout.finished && !physicsFrozen) {
       info_text.calc = "<span style='color: red'>Calculating layout...</span>";
       graph.layout.generate();
     } else {
@@ -407,6 +451,13 @@ Drawing.SimpleGraph = function(options) {
 
     function showEditPopup(node) {
         editingNode = node;
+        // Pause an in-progress checking session while editing (req 5). If a
+        // connection question was on screen, remember to restore it on close.
+        if(checking && checking.awaitingAnswer) {
+            checking.awaitingAnswer = false;
+            checking.resumeOverlay = true;
+            hideConnectionOverlay();
+        }
         document.getElementById('edit-label').value = node.data.title || node.id;
         document.getElementById('edit-description').value = node.data.description || '';
         document.getElementById('edit-overlay').style.display = 'flex';
@@ -417,6 +468,18 @@ Drawing.SimpleGraph = function(options) {
     function closeEditPopup() {
         editingNode = null;
         document.getElementById('edit-overlay').style.display = 'none';
+        updateQueueUI();
+        // Resume the checking session that was paused for editing (req 5).
+        if(checking) {
+            if(checking.pendingAdvance) {
+                // The edited node is a freshly created connecting node — move on.
+                checking.pendingAdvance = false;
+                goToTarget(checking.index + 1);
+            } else if(checking.resumeOverlay) {
+                checking.resumeOverlay = false;
+                showConnectionOverlay(checking.active, checking.targets[checking.index]);
+            }
+        }
     }
 
     function saveEditPopup() {
@@ -466,4 +529,407 @@ Drawing.SimpleGraph = function(options) {
   this.stop_calculating = function() {
     graph.layout.stop_calculating();
   };
+
+  // Public API for the checking workflow (also handy for scripting/automation).
+  this.startChecking = function(node) { startChecking(node); };
+  this.api = {
+      addChildNode: function(parent) { addNodeToGraph(parent); },
+      startChecking: function(node) { startChecking(node); },
+      answerConnection: function(yes) { answerConnection(yes); },
+      goToTarget: function(i) { goToTarget(i); },
+      finishChecking: function() { finishChecking(); },
+      closeEdit: function() { closeEditPopup(); },
+      areConnected: function(a, b) { return areConnected(a, b); },
+      getGraph: function() { return graph; },
+      getChecking: function() { return checking; },
+      getEdges: function() { return edgeObjects; }
+  };
+
+  // ==========================================================================
+  //  Node tracking, checking-against mode and the queue UI (added features)
+  // ==========================================================================
+
+  /**
+   *  Registers a node in the global registry and the checking queue. Every node
+   *  gets a `checkedAgainst` map (ids it has been compared to) and a reference
+   *  to the shared list of all nodes ever created (req 1).
+   */
+  function registerNode(node) {
+      node.data.checkedAgainst = node.data.checkedAgainst || {};
+      node.data.allNodes = allNodesEver; // shared list of all nodes ever created
+      if(allNodesEver.indexOf(node) === -1) allNodesEver.push(node);
+      if(queueOrder.indexOf(node) === -1) queueOrder.push(node);
+  }
+
+  // ---- small helpers -------------------------------------------------------
+
+  function nodeExists(node) {
+      return graph.nodeSet[node.id] !== undefined;
+  }
+
+  function otherExistingNodes(node) {
+      return graph.nodes.filter(function(n) { return n !== node; });
+  }
+
+  function checkedCount(node) {
+      var c = 0;
+      otherExistingNodes(node).forEach(function(n) {
+          if(node.data.checkedAgainst[n.id]) c++;
+      });
+      return c;
+  }
+
+  function uncheckedTargets(node) {
+      return otherExistingNodes(node).filter(function(n) {
+          return !node.data.checkedAgainst[n.id];
+      });
+  }
+
+  function needsChecking(node) {
+      return uncheckedTargets(node).length > 0;
+  }
+
+  function markChecked(a, b) {
+      a.data.checkedAgainst[b.id] = true;
+      b.data.checkedAgainst[a.id] = true;
+  }
+
+  function removeFromArray(arr, item) {
+      var idx = arr.indexOf(item);
+      if(idx >= 0) arr.splice(idx, 1);
+  }
+
+  function nodeName(node) {
+      return node.data.title || ("Node " + node.id);
+  }
+
+  function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, function(c) {
+          return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+      });
+  }
+
+  // ---- edge helpers (req 7) ------------------------------------------------
+
+  function areConnected(a, b) {
+      return edgeObjects.some(function(e) {
+          return (e.source === a && e.target === b) || (e.source === b && e.target === a);
+      });
+  }
+
+  /** Removes the direct edge between a and b (line, geometry and graph data). */
+  function removeDirectEdge(a, b) {
+      for(var i = edgeObjects.length - 1; i >= 0; i--) {
+          var e = edgeObjects[i];
+          if((e.source === a && e.target === b) || (e.source === b && e.target === a)) {
+              scene.remove(e.line);
+              if(e.line.geometry && e.line.geometry.dispose) e.line.geometry.dispose();
+              removeFromArray(geometries, e.geo);
+              edgeObjects.splice(i, 1);
+          }
+      }
+      // Remove from graph.edges (directed list)
+      for(var j = graph.edges.length - 1; j >= 0; j--) {
+          var ge = graph.edges[j];
+          if((ge.source === a && ge.target === b) || (ge.source === b && ge.target === a)) {
+              graph.edges.splice(j, 1);
+          }
+      }
+      // Remove from each node's adjacency list
+      removeFromArray(a.nodesTo, b);
+      removeFromArray(b.nodesTo, a);
+      removeFromArray(a.nodesFrom, b);
+      removeFromArray(b.nodesFrom, a);
+  }
+
+  /**
+   *  Creates a new node positioned between a and b and connects it to both.
+   *  If a and b were already directly connected, that direct edge is removed so
+   *  only the two new connections through the middle node remain (req 7).
+   */
+  function createConnectingNode(a, b) {
+      var mid = instantiateNode();
+      if(!mid) return null;
+
+      mid.position.x = (a.position.x + b.position.x) / 2;
+      mid.position.y = (a.position.y + b.position.y) / 2;
+      mid.position.z = (a.position.z + b.position.z) / 2;
+
+      // req 7: drop the pre-existing direct link between a and b
+      if(areConnected(a, b)) removeDirectEdge(a, b);
+
+      if(graph.addEdge(a, mid)) drawEdge(a, mid);
+      if(graph.addEdge(mid, b)) drawEdge(mid, b);
+
+      registerNode(mid);
+      info_text.nodes = "Nodes " + graph.nodes.length;
+      info_text.edges = "Edges " + graph.edges.length;
+      return mid;
+  }
+
+  // ---- tween (quick camera / node travel transitions) ----------------------
+
+  /**
+   *  Tweens a set of {vec, to} pairs over `duration` ms, then calls onComplete.
+   *  `vec` objects must expose mutable x/y/z (THREE.Vector3 works).
+   */
+  function startTween(items, duration, onComplete) {
+      var from = items.map(function(it) { return { x: it.vec.x, y: it.vec.y, z: it.vec.z }; });
+      activeTween = { items: items, from: from, duration: Math.max(1, duration), elapsed: 0, onComplete: onComplete };
+  }
+
+  function stepTween(dt) {
+      if(!activeTween) return;
+      activeTween.elapsed += dt;
+      var t = Math.min(1, activeTween.elapsed / activeTween.duration);
+      var e = t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t; // easeInOutQuad
+      for(var i = 0; i < activeTween.items.length; i++) {
+          var it = activeTween.items[i], f = activeTween.from[i], to = it.to;
+          it.vec.x = f.x + (to.x - f.x) * e;
+          it.vec.y = f.y + (to.y - f.y) * e;
+          it.vec.z = f.z + (to.z - f.z) * e;
+      }
+      if(t >= 1) {
+          var cb = activeTween.onComplete;
+          activeTween = null;
+          if(cb) cb();
+      }
+  }
+
+  // ---- checking-against mode (req 3 & 6) -----------------------------------
+
+  /** Starts checking `node` against every node it hasn't been checked against. */
+  function startChecking(node) {
+      if(checking) return;
+      if(!nodeExists(node)) return;
+      var targets = uncheckedTargets(node);
+      if(targets.length === 0) { updateQueueUI(); return; }
+
+      physicsFrozen = true;          // freeze physics (req 3)
+      controls.enabled = false;      // take over the camera
+
+      checking = {
+          active: node,
+          targets: targets,
+          index: 0,
+          awaitingAnswer: false,
+          pendingAdvance: false,
+          resumeOverlay: false,
+          savedActivePos: { x: node.position.x, y: node.position.y, z: node.position.z },
+          savedCamPos: camera.position.clone(),
+          savedTarget: controls.target.clone()
+      };
+
+      var banner = document.getElementById('checking-banner');
+      if(banner) banner.style.display = 'block';
+      updateQueueUI();
+      goToTarget(0);
+  }
+
+  /** Moves the active node next to target #i and frames it with the camera. */
+  function goToTarget(i) {
+      if(!checking) return;
+      hideConnectionOverlay();
+
+      if(i < 0) i = 0;
+      if(i >= checking.targets.length) { finishChecking(); return; }
+      checking.index = i;
+
+      var active = checking.active;
+      var target = checking.targets[i];
+      var spacing = 700;
+
+      var destPos = {
+          x: target.position.x + spacing,
+          y: target.position.y + spacing * 0.35,
+          z: target.position.z
+      };
+      var mid = {
+          x: (destPos.x + target.position.x) / 2,
+          y: (destPos.y + target.position.y) / 2,
+          z: (destPos.z + target.position.z) / 2
+      };
+      var camDest = { x: mid.x, y: mid.y, z: mid.z + 2200 };
+
+      // Quick transition (req: very fast camera movement)
+      startTween([
+          { vec: active.data.draw_object.position, to: destPos },
+          { vec: camera.position, to: camDest },
+          { vec: controls.target, to: mid }
+      ], 240, function() {
+          showConnectionOverlay(active, target);
+      });
+  }
+
+  /** Records the answer for the current pair and advances accordingly. */
+  function answerConnection(yes) {
+      if(!checking || !checking.awaitingAnswer) return;
+      checking.awaitingAnswer = false;
+      hideConnectionOverlay();
+
+      var active = checking.active;
+      var target = checking.targets[checking.index];
+      markChecked(active, target);
+
+      if(yes) {
+          // Create a connecting node between the two and queue it (req 3).
+          var mid = createConnectingNode(active, target);
+          updateQueueUI();
+          if(mid) {
+              // Auto-open its edit menu; checking resumes when the menu closes (req 4 & 5).
+              checking.pendingAdvance = true;
+              showEditPopup(mid);
+          } else {
+              goToTarget(checking.index + 1);
+          }
+      } else {
+          updateQueueUI();
+          goToTarget(checking.index + 1); // No connection -> next node (req 3)
+      }
+  }
+
+  /** Ends the session, restores positions/camera and unfreezes physics. */
+  function finishChecking() {
+      if(!checking) return;
+      hideConnectionOverlay();
+      var active = checking.active;
+      var savedCam = checking.savedCamPos;
+      var savedTarget = checking.savedTarget;
+
+      // Return the travelling node to its original spot.
+      active.data.draw_object.position.set(
+          checking.savedActivePos.x, checking.savedActivePos.y, checking.savedActivePos.z
+      );
+
+      var banner = document.getElementById('checking-banner');
+      if(banner) banner.style.display = 'none';
+      checking = null;
+
+      physicsFrozen = false;
+      relayout();    // let everything re-settle, including new connecting nodes
+
+      // Quickly glide the camera back, then return control to the user.
+      startTween([
+          { vec: camera.position, to: { x: savedCam.x, y: savedCam.y, z: savedCam.z } },
+          { vec: controls.target, to: { x: savedTarget.x, y: savedTarget.y, z: savedTarget.z } }
+      ], 240, function() {
+          controls.enabled = true;
+      });
+
+      updateQueueUI();
+  }
+
+  // ---- connection overlay --------------------------------------------------
+
+  function showConnectionOverlay(active, target) {
+      if(!checking) return;
+      checking.awaitingAnswer = true;
+      var overlay = document.getElementById('connection-overlay');
+      if(!overlay) return;
+      document.getElementById('connection-pair').innerHTML =
+          '<strong>' + escapeHtml(nodeName(active)) + '</strong> &harr; <strong>' +
+          escapeHtml(nodeName(target)) + '</strong>';
+      document.getElementById('connection-progress').textContent =
+          'Node ' + (checking.index + 1) + ' of ' + checking.targets.length;
+      overlay.style.display = 'block';
+  }
+
+  function hideConnectionOverlay() {
+      var overlay = document.getElementById('connection-overlay');
+      if(overlay) overlay.style.display = 'none';
+  }
+
+  // ---- queue panel UI (req 2) ----------------------------------------------
+
+  function updateQueueUI() {
+      var listEl = document.getElementById('queue-list');
+      if(!listEl) return;
+
+      var items = queueOrder.filter(function(n) {
+          return nodeExists(n) && needsChecking(n);
+      });
+
+      var countEl = document.getElementById('queue-count');
+      if(countEl) countEl.textContent = items.length;
+
+      // Overall progress across the whole graph (checked pairs / possible pairs).
+      var totalPairs = 0, checkedPairs = 0;
+      var nodes = graph.nodes;
+      for(var a = 0; a < nodes.length; a++) {
+          for(var b = a + 1; b < nodes.length; b++) {
+              totalPairs++;
+              if(nodes[a].data.checkedAgainst && nodes[a].data.checkedAgainst[nodes[b].id]) checkedPairs++;
+          }
+      }
+      var overallEl = document.getElementById('queue-overall');
+      if(overallEl) overallEl.textContent = checkedPairs + '/' + totalPairs + ' checked';
+
+      listEl.innerHTML = '';
+      if(items.length === 0) {
+          var empty = document.createElement('li');
+          empty.className = 'queue-empty';
+          empty.textContent = 'All nodes fully checked 🎉';
+          listEl.appendChild(empty);
+          return;
+      }
+
+      items.forEach(function(n) {
+          var total = otherExistingNodes(n).length;
+          var done = checkedCount(n);
+          var li = document.createElement('li');
+          li.className = 'queue-item';
+          if(checking && checking.active === n) li.classList.add('q-active');
+          li.innerHTML =
+              '<span class="q-name">' + escapeHtml(nodeName(n)) + '</span>' +
+              '<span class="q-prog">' + done + '/' + total + '</span>';
+          li.title = checking ? 'Finish the current check first' :
+                                'Check "' + nodeName(n) + '" against the remaining nodes';
+          li.addEventListener('click', function() {
+              if(!checking) startChecking(n);
+          });
+          listEl.appendChild(li);
+      });
+  }
+
+  // ---- wiring (buttons, keyboard, collapse) --------------------------------
+
+  function setupCheckingUI() {
+      var yesBtn = document.getElementById('connection-yes');
+      var noBtn = document.getElementById('connection-no');
+      if(yesBtn) yesBtn.addEventListener('click', function() { answerConnection(true); });
+      if(noBtn) noBtn.addEventListener('click', function() { answerConnection(false); });
+
+      var stopBtn = document.getElementById('connection-stop');
+      if(stopBtn) stopBtn.addEventListener('click', function() { finishChecking(); });
+
+      var toggle = document.getElementById('queue-toggle');
+      var panel = document.getElementById('queue-panel');
+      if(toggle && panel) {
+          toggle.addEventListener('click', function() {
+              panel.classList.toggle('collapsed');
+              toggle.textContent = panel.classList.contains('collapsed') ? '‹' : '›';
+          });
+      }
+
+      // Keyboard shortcuts for the checking workflow (req 3 & 6).
+      document.addEventListener('keydown', function(e) {
+          // Don't hijack keys while the edit menu is open.
+          var editOpen = document.getElementById('edit-overlay').style.display === 'flex';
+          if(editOpen || !checking) return;
+
+          if(e.key === 'y' || e.key === 'Y') {
+              answerConnection(true);
+          } else if(e.key === 'n' || e.key === 'N') {
+              answerConnection(false);
+          } else if(e.key === 'ArrowRight') {
+              e.preventDefault();
+              goToTarget(checking.index + 1); // skip forward
+          } else if(e.key === 'ArrowLeft') {
+              e.preventDefault();
+              goToTarget(checking.index - 1); // step backward to revisit/edit
+          } else if(e.key === 'Escape') {
+              finishChecking();
+          }
+      });
+  }
 };

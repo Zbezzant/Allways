@@ -280,6 +280,139 @@
             padding: 8px 16px; border: none;
             background: #0884F7; color: #fff; border-radius: 4px; cursor: pointer;
         }
+
+        /* ---- Right queue panel (checking against) ---- */
+        #queue-panel {
+            position: fixed;
+            top: 0; right: 0; bottom: 0;
+            width: 240px;
+            background: #E1E1E1;
+            border-left: 1px solid #c4c4c4;
+            display: flex;
+            flex-direction: column;
+            z-index: 120;
+            transition: transform 0.2s ease;
+            box-shadow: -2px 0 8px rgba(0,0,0,0.08);
+        }
+        #queue-panel.collapsed { transform: translateX(240px); }
+
+        #queue-toggle {
+            position: absolute;
+            left: -26px; top: 12px;
+            width: 26px; height: 40px;
+            background: #E1E1E1;
+            border: 1px solid #c4c4c4;
+            border-right: none;
+            border-radius: 6px 0 0 6px;
+            cursor: pointer;
+            font-size: 18px;
+            color: #424242;
+            font-family: 'OpenDyslexicCanvas', Arial;
+            line-height: 38px;
+        }
+        #queue-toggle:hover { color: #0884F7; }
+
+        #queue-header {
+            padding: 12px 12px 8px;
+            border-bottom: 1px solid #c4c4c4;
+        }
+        #queue-title {
+            font-size: 11px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            color: #424242;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        #queue-count-badge {
+            background: #0884F7; color: #fff;
+            border-radius: 10px; padding: 1px 8px; font-size: 11px;
+        }
+        #queue-overall {
+            margin-top: 6px;
+            font-size: 12px;
+            color: #6B6B6B;
+        }
+
+        #queue-list {
+            list-style: none;
+            margin: 0; padding: 6px;
+            overflow-y: auto;
+            flex: 1;
+        }
+        .queue-item {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            padding: 7px 9px;
+            margin-bottom: 5px;
+            background: #fff;
+            border: 1px solid #d6d6d6;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 12px;
+            transition: border-color 0.12s, background 0.12s;
+        }
+        .queue-item:hover { border-color: #0884F7; background: #f4faff; }
+        .queue-item.q-active { border-color: #4BC17E; background: #effaf2; }
+        .queue-item .q-name {
+            flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #424242;
+        }
+        .queue-item .q-prog {
+            flex-shrink: 0; font-size: 11px; color: #fff;
+            background: #6B6B6B; border-radius: 8px; padding: 1px 7px;
+        }
+        .queue-empty { padding: 14px 8px; font-size: 12px; color: #6B6B6B; text-align: center; }
+
+        /* ---- Connection question overlay ---- */
+        #connection-overlay {
+            display: none;
+            position: fixed;
+            bottom: 28px; left: 50%;
+            transform: translateX(-50%);
+            z-index: 1100;
+            background: #E1E1E1;
+            border: 1px solid #949494;
+            border-radius: 10px;
+            padding: 16px 22px;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.25);
+            text-align: center;
+            font-family: 'OpenDyslexicCanvas', Arial;
+            min-width: 320px;
+        }
+        #connection-overlay h4 { margin: 0 0 6px; font-size: 16px; color: #424242; }
+        #connection-pair { font-size: 13px; color: #424242; margin-bottom: 4px; }
+        #connection-progress { font-size: 11px; color: #6B6B6B; margin-bottom: 12px; }
+        #connection-buttons { display: flex; justify-content: center; gap: 10px; }
+        #connection-buttons button {
+            font-family: 'OpenDyslexicCanvas', Arial;
+            padding: 8px 18px; border: none; border-radius: 5px; cursor: pointer; font-size: 13px;
+        }
+        #connection-yes { background: #4BC17E; color: #fff; }
+        #connection-yes:hover { background: #3aa869; }
+        #connection-no { background: #B00020; color: #fff; }
+        #connection-no:hover { background: #8a0019; }
+        #connection-stop { background: transparent; border: 1px solid #6B6B6B !important; color: #6B6B6B; }
+        #connection-stop:hover { background: #6B6B6B; color: #fff; }
+        #connection-hint { margin-top: 10px; font-size: 10px; color: #6B6B6B; }
+
+        /* ---- Checking banner ---- */
+        #checking-banner {
+            display: none;
+            position: fixed;
+            top: 10px; left: 50%;
+            transform: translateX(-50%);
+            z-index: 1090;
+            background: #0884F7;
+            color: #fff;
+            padding: 5px 14px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-family: 'OpenDyslexicCanvas', Arial;
+            box-shadow: 0 4px 14px rgba(0,0,0,0.2);
+        }
     </style>
 </head>
 <body onload="createDrawing()">
@@ -310,6 +443,32 @@
         <button id="add-project-btn">+ Add Project</button>
     </div>
     <div id="panel-bottom"></div>
+</div>
+
+<div id="checking-banner">Checking mode &mdash; press <strong>Y</strong>/<strong>N</strong>, &larr;/&rarr; to navigate, <strong>Esc</strong> to stop</div>
+
+<div id="queue-panel">
+    <button id="queue-toggle" title="Show / hide queue">›</button>
+    <div id="queue-header">
+        <div id="queue-title">
+            <span>Check Queue</span>
+            <span id="queue-count-badge"><span id="queue-count">0</span></span>
+        </div>
+        <div id="queue-overall">0/0 checked</div>
+    </div>
+    <ul id="queue-list"></ul>
+</div>
+
+<div id="connection-overlay">
+    <h4>Is there a connection?</h4>
+    <div id="connection-pair"></div>
+    <div id="connection-progress"></div>
+    <div id="connection-buttons">
+        <button id="connection-yes">Yes (Y)</button>
+        <button id="connection-no">No (N)</button>
+        <button id="connection-stop">Stop (Esc)</button>
+    </div>
+    <div id="connection-hint">Use &larr; / &rarr; to revisit or skip nodes</div>
 </div>
 
 <div id="confirm-overlay">
