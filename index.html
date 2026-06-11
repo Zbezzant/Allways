@@ -123,11 +123,6 @@
             /* top portion — projects list */
         }
 
-        #panel-bottom {
-            flex: 1;
-            /* reserved for later */
-        }
-
         #projects-header {
             font-size: 10px;
             text-transform: uppercase;
@@ -202,6 +197,116 @@
             transition: border-color 0.15s, color 0.15s;
         }
         #add-project-btn:hover { border-color: #0884F7; color: #0884F7; }
+
+        /* ---- Left-panel node tree ---- */
+        #panel-bottom {
+            flex: 1;
+            margin-top: 14px;
+            display: flex;
+            flex-direction: column;
+            min-height: 0;
+        }
+        #tree-header {
+            font-size: 10px;
+            text-transform: uppercase;
+            color: #424242;
+            letter-spacing: 1px;
+            margin-bottom: 6px;
+            flex-shrink: 0;
+        }
+        #node-tree {
+            list-style: none;
+            margin: 0;
+            padding: 0;
+            overflow-y: auto;
+            flex: 1;
+            min-height: 0;
+        }
+        .tree-cat { margin-bottom: 1px; }
+        .tree-cat-row {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            padding: 3px 2px;
+            cursor: pointer;
+            border-radius: 3px;
+            font-size: 12px;
+            color: #424242;
+            user-select: none;
+        }
+        .tree-cat-row:hover { background: #d4d4d4; }
+        .tree-arrow {
+            flex-shrink: 0;
+            width: 10px;
+            font-size: 9px;
+            color: #6B6B6B;
+            transition: transform 0.15s;
+            display: inline-block;
+            text-align: center;
+        }
+        .tree-cat.expanded .tree-arrow { transform: rotate(90deg); }
+        .tree-cat-color {
+            width: 11px; height: 11px;
+            border-radius: 50%;
+            flex-shrink: 0;
+            border: 1px solid rgba(0,0,0,0.2);
+        }
+        .tree-cat-name {
+            flex: 1;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .tree-cat-row.cat-hidden { opacity: 0.45; }
+        .tree-cat-row.cat-hidden .tree-cat-name { text-decoration: line-through; }
+        .tree-cat-count {
+            flex-shrink: 0;
+            font-size: 10px;
+            color: #6B6B6B;
+            background: #cfcfcf;
+            border-radius: 8px;
+            padding: 0 6px;
+            line-height: 15px;
+        }
+        .tree-nodes {
+            list-style: none;
+            margin: 0;
+            padding: 0;
+            display: none;
+        }
+        .tree-cat.expanded .tree-nodes { display: block; }
+        .tree-node-item {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            padding: 3px 2px 3px 22px;
+            cursor: pointer;
+            font-size: 12px;
+            color: #424242;
+            border-radius: 3px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .tree-node-item:hover { background: #d4d4d4; color: #0884F7; }
+        .tree-node-dot {
+            width: 7px; height: 7px;
+            border-radius: 50%;
+            flex-shrink: 0;
+            border: 1px solid rgba(0,0,0,0.2);
+        }
+        .tree-node-name {
+            flex: 1;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .tree-empty {
+            font-size: 11px;
+            color: #6B6B6B;
+            padding: 2px 2px 2px 22px;
+            font-style: italic;
+        }
 
         /* Confirm popup */
         #confirm-overlay {
@@ -525,7 +630,10 @@
         <ul id="project-list"></ul>
         <button id="add-project-btn">+ Add Project</button>
     </div>
-    <div id="panel-bottom"></div>
+    <div id="panel-bottom">
+        <div id="tree-header">Nodes</div>
+        <ul id="node-tree"></ul>
+    </div>
 </div>
 
 <div id="checking-banner">Checking mode &mdash; press <strong>Y</strong>/<strong>N</strong>, &larr;/&rarr; to navigate, <strong>Esc</strong> to stop</div>

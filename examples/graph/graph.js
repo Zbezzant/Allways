@@ -244,6 +244,7 @@ Drawing.SimpleGraph = function(options) {
       info_text.nodes = "Nodes " + graph.nodes.length;
       info_text.edges = "Edges " + graph.edges.length;
       updateQueueUI();
+      renderNodeTree();
   }
 
   /**
@@ -274,6 +275,7 @@ Drawing.SimpleGraph = function(options) {
       info_text.edges  = "Edges " + graph.edges.length;
 
       updateQueueUI();
+      renderNodeTree();
       // Auto-open the edit menu for every newly created node (req 4).
       showEditPopup(newNode);
   }
@@ -558,6 +560,7 @@ Drawing.SimpleGraph = function(options) {
             node.data.label_object = label_object;
             scene.add(label_object);
         }
+        renderNodeTree();   // node title changed -> refresh the tree label
     }
 
   /**
@@ -601,7 +604,9 @@ Drawing.SimpleGraph = function(options) {
       toggleCategory: function(id) { var c = getCategory(id); if(c) toggleCategory(c); return c; },
       assignCategory: function(node, id) { assignCategory(node, id); },
       getCategories: function() { return categories; },
-      isNodeVisible: function(node) { return isNodeVisible(node); }
+      isNodeVisible: function(node) { return isNodeVisible(node); },
+      flyToNode: function(node, cb) { flyToNode(node, cb); },
+      renderNodeTree: function() { renderNodeTree(); }
   };
 
   // ==========================================================================
@@ -612,7 +617,7 @@ Drawing.SimpleGraph = function(options) {
   function initCategories() {
       categories = [];
       nextCategoryId = 1;
-      var c = { id: nextCategoryId++, name: 'General', colorIndex: 0, visible: true };
+      var c = { id: nextCategoryId++, name: 'General', colorIndex: 0, visible: true, expanded: true };
       categories.push(c);
       defaultCategoryId = c.id;
   }
@@ -647,7 +652,8 @@ Drawing.SimpleGraph = function(options) {
           id: nextCategoryId++,
           name: name || ('Category ' + (categories.length + 1)),
           colorIndex: categories.length,
-          visible: true
+          visible: true,
+          expanded: true
       };
       categories.push(c);
       return c;
@@ -660,6 +666,7 @@ Drawing.SimpleGraph = function(options) {
       node.data.categoryId = catId;
       applyNodeColor(node);
       applyVisibility();
+      renderNodeTree();   // node moved to a different category branch
   }
 
   /** Updates a node's draw colour (and the hover-restore hex). */
@@ -691,6 +698,7 @@ Drawing.SimpleGraph = function(options) {
       applyVisibility();
       renderCategoryBar();
       updateQueueUI();
+      renderNodeTree();   // reflect the hidden/visible styling in the tree
   }
 
   /** Fills the edit-popup category <select>. */
@@ -715,7 +723,7 @@ Drawing.SimpleGraph = function(options) {
       categories.forEach(function(c) {
           var tab = document.createElement('div');
           tab.className = 'cat-tab' + (c.visible === false ? ' cat-disabled' : '');
-          tab.title = (c.visible === false ? 'Show "' : 'Hide "') + c.name + '" (double-click to rename)';
+          tab.title = (c.visible === false ? 'Show "' : 'Hide "') + c.name + '" (right-click or double-click to rename)';
 
           var sw = document.createElement('span');
           sw.className = 'cat-color';
@@ -733,6 +741,12 @@ Drawing.SimpleGraph = function(options) {
           });
           // double-click to rename (mirrors the project rename pattern)
           tab.addEventListener('dblclick', function(e) {
+              e.stopPropagation();
+              startCategoryRename(tab, nm, c);
+          });
+          // right-click to rename as well (doesn't toggle visibility)
+          tab.addEventListener('contextmenu', function(e) {
+              e.preventDefault();
               e.stopPropagation();
               startCategoryRename(tab, nm, c);
           });
@@ -766,6 +780,7 @@ Drawing.SimpleGraph = function(options) {
           if(input.parentNode) input.parentNode.removeChild(input);
           nameSpan.style.display = '';
           renderCategoryBar();
+          renderNodeTree();   // category name changed in the tree too
           // keep the edit-popup dropdown labels in sync if it's open
           var sel = document.getElementById('edit-category');
           if(sel && editingNode) populateCategoryDropdown(editingNode.data.categoryId);
@@ -793,9 +808,137 @@ Drawing.SimpleGraph = function(options) {
                   var nm = tab.querySelector('.cat-name');
                   if(nm) startCategoryRename(tab, nm, c);
               }
+              renderNodeTree();
           });
       }
       renderCategoryBar();
+      renderNodeTree();
+  }
+
+  // ==========================================================================
+  //  Left-panel node tree (categories -> nodes) - added feature
+  // ==========================================================================
+
+  /**
+   *  Smoothly glides the camera so the given node is framed, then runs the
+   *  optional callback (used to open the edit popup once the camera arrives).
+   */
+  function flyToNode(node, onComplete) {
+      if(!node || !node.data || !node.data.draw_object) {
+          if(onComplete) onComplete();
+          return;
+      }
+      // Don't fight an in-progress checking session (it owns the camera).
+      if(checking) { if(onComplete) onComplete(); return; }
+
+      var p = node.data.draw_object.position;
+      var dist = 1600;                       // framing distance
+      var camDest = { x: p.x, y: p.y + dist * 0.25, z: p.z + dist };
+      var targetDest = { x: p.x, y: p.y, z: p.z };
+
+      controls.enabled = false;              // take over the camera during the glide
+      startTween([
+          { vec: camera.position, to: camDest },
+          { vec: controls.target, to: targetDest }
+      ], 420, function() {
+          controls.enabled = true;
+          if(onComplete) onComplete();
+      });
+  }
+
+  /** Returns the nodes that currently belong to a given category. */
+  function nodesInCategory(catId) {
+      return graph.nodes.filter(function(n) {
+          var cid = (n.data && n.data.categoryId !== undefined) ? n.data.categoryId : defaultCategoryId;
+          return cid === catId;
+      });
+  }
+
+  /**
+   *  Rebuilds the left-panel tree: each category is a collapsible row and its
+   *  member nodes are listed underneath. Clicking a node flies the camera to it
+   *  and opens its edit window. Called on every relevant mutation (req: dynamic).
+   */
+  function renderNodeTree() {
+      var root = document.getElementById('node-tree');
+      if(!root) return;
+      root.innerHTML = '';
+
+      categories.forEach(function(cat) {
+          var members = nodesInCategory(cat.id);
+
+          var li = document.createElement('li');
+          li.className = 'tree-cat' + (cat.expanded ? ' expanded' : '');
+
+          var rowEl = document.createElement('div');
+          rowEl.className = 'tree-cat-row' + (cat.visible === false ? ' cat-hidden' : '');
+          rowEl.title = cat.name;
+
+          var arrow = document.createElement('span');
+          arrow.className = 'tree-arrow';
+          arrow.textContent = '\u25B6'; // ► (CSS rotates it when expanded)
+          rowEl.appendChild(arrow);
+
+          var color = document.createElement('span');
+          color.className = 'tree-cat-color';
+          color.style.background = CATEGORY_COLORS[cat.colorIndex] || CATEGORY_COLORS[0];
+          rowEl.appendChild(color);
+
+          var name = document.createElement('span');
+          name.className = 'tree-cat-name';
+          name.textContent = cat.name;
+          rowEl.appendChild(name);
+
+          var count = document.createElement('span');
+          count.className = 'tree-cat-count';
+          count.textContent = members.length;
+          rowEl.appendChild(count);
+
+          // Click the row to expand / collapse this category.
+          rowEl.addEventListener('click', function() {
+              cat.expanded = !cat.expanded;
+              li.classList.toggle('expanded', cat.expanded);
+          });
+
+          li.appendChild(rowEl);
+
+          var nodeList = document.createElement('ul');
+          nodeList.className = 'tree-nodes';
+
+          if(members.length === 0) {
+              var empty = document.createElement('li');
+              empty.className = 'tree-empty';
+              empty.textContent = 'No nodes';
+              nodeList.appendChild(empty);
+          } else {
+              members.forEach(function(n) {
+                  var item = document.createElement('li');
+                  item.className = 'tree-node-item';
+                  item.title = nodeName(n);
+
+                  var dot = document.createElement('span');
+                  dot.className = 'tree-node-dot';
+                  dot.style.background = CATEGORY_COLORS[cat.colorIndex] || CATEGORY_COLORS[0];
+                  item.appendChild(dot);
+
+                  var nName = document.createElement('span');
+                  nName.className = 'tree-node-name';
+                  nName.textContent = nodeName(n);
+                  item.appendChild(nName);
+
+                  // Click a node title: fly the camera to it, then open its editor.
+                  item.addEventListener('click', function(e) {
+                      e.stopPropagation();
+                      flyToNode(n, function() { showEditPopup(n); });
+                  });
+
+                  nodeList.appendChild(item);
+              });
+          }
+
+          li.appendChild(nodeList);
+          root.appendChild(li);
+      });
   }
 
   // ==========================================================================
@@ -918,6 +1061,7 @@ Drawing.SimpleGraph = function(options) {
       registerNode(mid);
       info_text.nodes = "Nodes " + graph.nodes.length;
       info_text.edges = "Edges " + graph.edges.length;
+      renderNodeTree();
       return mid;
   }
 
